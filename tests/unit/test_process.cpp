@@ -6,6 +6,7 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -61,6 +62,16 @@ namespace proc {
    * @return True if the command succeeded or its permission-denied launch was allowed.
    */
   bool wait_for_prep_command(boost::process::v1::child &child, const std::string &command, std::error_code &ec, bool allow_permission_denied);
+
+  /**
+   * @brief Wait for an undo command, bounding the Linux Steam close request.
+   * @param child Undo process under test.
+   * @param command Prepared undo command.
+   * @param timeout Application exit timeout.
+   * @param ec Process wait error.
+   * @return True if an exit code is available.
+   */
+  bool wait_for_undo_command(boost::process::v1::child &child, std::string_view command, std::chrono::seconds timeout, std::error_code &ec);
 }  // namespace proc
 
 namespace {
@@ -80,6 +91,53 @@ namespace {
 #endif
   }
 }  // namespace
+
+#ifdef __linux__
+TEST(ProcessTest, SteamCloseTimeoutLeavesTheClientRunning) {
+  std::error_code ec;
+  boost::process::v1::child child("/bin/sleep", "5", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const auto cleanup = util::fail_guard([&child, &ec]() {
+    child.terminate(ec);
+    child.wait(ec);
+  });
+
+  const auto command = proc::prepare_command("setsid steam steam://close/bigpicture");
+  EXPECT_FALSE(proc::wait_for_undo_command(child, command, std::chrono::seconds::zero(), ec));
+  EXPECT_FALSE(ec) << ec.message();
+  EXPECT_TRUE(child.running());
+}
+
+TEST(ProcessTest, SteamClosePreservesTheExitCodeWhenItFinishes) {
+  std::error_code ec;
+  auto child = launch_prep_test_child(7, ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  const auto command = proc::prepare_command("setsid steam steam://close/bigpicture");
+  EXPECT_TRUE(proc::wait_for_undo_command(child, command, std::chrono::seconds {5}, ec));
+  EXPECT_FALSE(ec) << ec.message();
+  EXPECT_EQ(child.exit_code(), 7);
+}
+
+TEST(ProcessTest, UndoWaitFailureDoesNotSupplyAnExitCode) {
+  // The current process is not our child, so waitpid() fails without blocking.
+  boost::process::v1::child child {static_cast<boost::process::v1::pid_t>(getpid())};
+  std::error_code ec;
+  EXPECT_FALSE(proc::wait_for_undo_command(child, "custom-undo", std::chrono::seconds::zero(), ec));
+  EXPECT_TRUE(ec);
+}
+#endif
+
+TEST(ProcessTest, CustomUndoCommandKeepsItsSynchronousWait) {
+  std::error_code ec;
+  auto child = launch_prep_test_child(0, ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  const auto command = proc::prepare_command("setsid steam steam://close/bigpicture --custom");
+  EXPECT_TRUE(proc::wait_for_undo_command(child, command, std::chrono::seconds::zero(), ec));
+  EXPECT_FALSE(ec) << ec.message();
+  EXPECT_EQ(child.exit_code(), 0);
+}
 
 TEST(ProcessTest, DesktopSkipsPermissionDeniedPrepLaunches) {
   boost::process::v1::child child;
@@ -560,6 +618,24 @@ protected:
 
   fs::path test_dir;
 };
+
+#if defined(__linux__) && !defined(SUNSHINE_BUILD_FLATPAK)
+TEST_F(ProcessRefreshTest, FailedUndoLaunchDoesNotSkipRemainingCleanup) {
+  proc::ctx_t app {};
+  app.id = "42";
+  app.working_dir = test_dir.string();
+  // Undo commands run in reverse order.
+  app.prep_cmds.emplace_back("", "touch cleanup-complete", false);
+  app.prep_cmds.emplace_back("", "sunshine-nonexistent-undo-command", false);
+  boost::process::v1::environment env = boost::this_process::environment();
+  proc::proc_t process(std::move(env), {std::move(app)});
+
+  ASSERT_EQ(process.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  process.terminate();
+  EXPECT_TRUE(fs::exists(test_dir / "cleanup-complete"));
+  EXPECT_EQ(process.running(), 0);
+}
+#endif
 
 /**
  * @brief Test fixture for testing updates to process apps and environment.
